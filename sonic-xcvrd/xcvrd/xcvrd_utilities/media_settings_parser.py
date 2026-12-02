@@ -621,9 +621,11 @@ def notify_media_setting(logical_port_name, transceiver_dict,
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
     if asic_index is not None:
         ns = common.get_namespace_from_asic_id(asic_index)
-        if (xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) is None
-                and common.is_syncd_warm_restore_complete(ns)
+        # Warm-restore flag first: outside the warm window (the common case) this short-circuits
+        # before the APPL_DB / STATE_DB reads below.
+        if (common.is_syncd_warm_restore_complete(ns)
                 and not common.is_fast_reboot_enabled(ns)
+                and xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) is None
                 and xcvr_table_helper.get_state_db_port_table_val_by_key(
                     logical_port_name, port_mapping, 'host_tx_ready') == 'true'):
             helper_logger.log_notice("Notify media setting: warm upgrade, MAC up and no SI field for "
