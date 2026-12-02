@@ -551,20 +551,70 @@ def get_speed_lane_count_and_subport(port, cfg_port_tbl):
     return port_speed, lane_count, subport_num
 
 
+def notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping):
+    """Publish SI_SETTINGS_UNAVAIL for a port with no media settings: a terminal signal that lets
+    orchagent stop deferring and bring the port up on default serdes."""
+    if not xcvr_table_helper:
+        return
+    asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
+    if asic_index is None:
+        return
+    physical_port_list = port_mapping.logical_port_name_to_physical_port_list(logical_port_name)
+    if physical_port_list is None:
+        return
+
+    ganged_port = len(physical_port_list) > 1
+    ganged_member_num = 1
+    app_port_tbl = xcvr_table_helper.get_app_port_tbl(asic_index)
+    for _ in physical_port_list:
+        port_name = common.get_physical_port_name(logical_port_name, ganged_member_num, ganged_port)
+        ganged_member_num += 1
+        app_port_tbl.set(port_name, [(SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_UNAVAIL_VALUE)])
+        helper_logger.log_notice("Notify media setting: no SI settings for port {}, "
+                                 "publishing SI_SETTINGS_UNAVAIL".format(port_name))
+
+
+def notify_si_settings_default(logical_port_name, xcvr_table_helper, port_mapping):
+    """Publish SI_SETTINGS_DEFAULT on transceiver removal so orchagent re-arms its admin gate and the
+    next insert's admin-up waits for the new module's SI."""
+    if not xcvr_table_helper:
+        return
+    asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
+    if asic_index is None:
+        return
+    physical_port_list = port_mapping.logical_port_name_to_physical_port_list(logical_port_name)
+    if physical_port_list is None:
+        return
+
+    ganged_port = len(physical_port_list) > 1
+    ganged_member_num = 1
+    app_port_tbl = xcvr_table_helper.get_app_port_tbl(asic_index)
+    for _ in physical_port_list:
+        port_name = common.get_physical_port_name(logical_port_name, ganged_member_num, ganged_port)
+        ganged_member_num += 1
+        app_port_tbl.set(port_name, [(SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_DEFAULT_VALUE)])
+        helper_logger.log_notice("Notify media setting: transceiver removed for port {}, "
+                                 "publishing SI_SETTINGS_DEFAULT".format(port_name))
+
+
 def notify_media_setting(logical_port_name, transceiver_dict,
                          xcvr_table_helper, port_mapping):
-
-    if not media_settings_present():
-        return
 
     if not xcvr_table_helper:
         helper_logger.log_error("Notify media setting: xcvr_table_helper "
                                 "not initialized for lport {}".format(logical_port_name))
         return
 
-    if not xcvr_table_helper.is_npu_si_settings_update_required(logical_port_name, port_mapping):
-        helper_logger.log_notice("Notify media setting: Media settings already "
-                                 "notified for lport {}".format(logical_port_name))
+    # Fire-once (warm-safe): skip if APPL_DB already holds a terminal value - re-publishing on a warm
+    # restart could make orchagent reprogram serdes on an up MAC.
+    if not xcvr_table_helper.is_si_settings_update_required(logical_port_name, port_mapping):
+        helper_logger.log_notice("Notify media setting: SI already notified for lport {}, "
+                                 "skipping re-publish".format(logical_port_name))
+        return
+
+    if not media_settings_present():
+        # No media settings: publish UNAVAIL so orchagent brings the port up on default serdes.
+        notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
         return
 
     asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
@@ -609,7 +659,8 @@ def notify_media_setting(logical_port_name, transceiver_dict,
         custom_media_dict = get_custom_media_settings_value(physical_port, key)
 
         if not media_dict and not custom_media_dict:
-            helper_logger.log_info("Error in obtaining media setting for {}".format(logical_port_name))
+            helper_logger.log_info("No media setting for {}; publishing SI_SETTINGS_UNAVAIL".format(logical_port_name))
+            notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
             return
 
         fvs_list = MediaSettingsParserBase.to_db_value(
@@ -622,8 +673,13 @@ def notify_media_setting(logical_port_name, transceiver_dict,
             fvs_list.append((CustomMediaSettingsParser.CUSTOM_SERDES_ATTRS_KEY_IN_DB, custom_db_value))
 
         if not fvs_list:
-            helper_logger.log_info("Error in obtaining media setting for {}".format(logical_port_name))
+            helper_logger.log_info("No media setting for {}; publishing SI_SETTINGS_UNAVAIL".format(logical_port_name))
+            notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
             return
+
+        # Send the notification in the same APPL_DB update as the serdes settings, so orchagent gets
+        # both atomically. Counterless, no ack.
+        fvs_list.append((SI_SETTINGS_NOTIFICATION_KEY, SI_SETTINGS_NOTIFIED_VALUE))
 
         fvs = swsscommon.FieldValuePairs(len(fvs_list))
 
@@ -633,6 +689,5 @@ def notify_media_setting(logical_port_name, transceiver_dict,
             fvs[index] = (str(media_key), str(val_str))
 
         xcvr_table_helper.get_app_port_tbl(asic_index).set(port_name, fvs)
-        xcvr_table_helper.get_state_port_tbl(asic_index).set(logical_port_name, [(NPU_SI_SETTINGS_SYNC_STATUS_KEY, NPU_SI_SETTINGS_NOTIFIED_VALUE)])
         helper_logger.log_notice("Notify media setting: Published SI setting "
                                  "for lport {} in APP_DB".format(logical_port_name))

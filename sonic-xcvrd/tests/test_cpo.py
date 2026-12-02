@@ -670,7 +670,7 @@ class TestCpoStateUpdateTask:
         task.xcvr_table_helper.get_cfg_port_tbl(0).get.return_value = (
             True, [('speed', '400000'), ('lanes', '1,2,3,4')])
         monkeypatch.setattr(task.xcvr_table_helper, 'get_gearbox_line_lanes_dict', MagicMock(return_value={}))
-        monkeypatch.setattr(task.xcvr_table_helper, 'is_npu_si_settings_update_required', MagicMock(return_value=True))
+        monkeypatch.setattr(task.xcvr_table_helper, 'is_si_settings_update_required', MagicMock(return_value=True))
         settings = {'GLOBAL_MEDIA_SETTINGS': {'1-1': {
             'FAKE_MANUFACTURER-FAKE_MODEL': {
                 'main': {'lane0': '0x11', 'lane1': '0x12', 'lane2': '0x13', 'lane3': '0x14'},
