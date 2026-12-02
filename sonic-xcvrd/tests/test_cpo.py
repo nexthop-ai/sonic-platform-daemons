@@ -688,7 +688,12 @@ class TestCpoStateUpdateTask:
         app_table.set.assert_called_once()
         port, values = app_table.set.call_args.args
         assert port == 'Ethernet0'
-        assert dict(values) == {'main': '0x11,0x12,0x13,0x14'}
+        # Fire-once publishes the serdes FVs together with the terminal SI notification.
+        assert dict(values) == {
+            'main': '0x11,0x12,0x13,0x14',
+            xcvrd.media_settings_parser.SI_SETTINGS_NOTIFICATION_KEY:
+                xcvrd.media_settings_parser.SI_SETTINGS_NOTIFIED_VALUE,
+        }
 
 
 class TestCpoDomInfoUpdateTask:
