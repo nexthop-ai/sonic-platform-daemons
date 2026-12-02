@@ -612,12 +612,30 @@ def notify_media_setting(logical_port_name, transceiver_dict,
                                  "skipping re-publish".format(logical_port_name))
         return
 
+    # Warm-upgrade guard: a warm boot from an image that never wrote si_settings_notification
+    # (pre-fire-once / NPU_SI) leaves the field absent while the MAC stays up (host_tx_ready 'true',
+    # retained in STATE_DB). Publishing NOTIFIED then carries serdes FVs that orchagent would use to
+    # reprogram - and bounce - the live MAC once its warm-restore window closes. Publish UNAVAIL
+    # instead: it releases the gate with no serdes, so no flap. Warm only - a fast reboot re-inits the
+    # ASIC (MAC is down), so NOTIFIED is safe and required there.
+    asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
+    if asic_index is not None:
+        ns = common.get_namespace_from_asic_id(asic_index)
+        if (xcvr_table_helper.get_si_settings_notification(logical_port_name, port_mapping) is None
+                and common.is_syncd_warm_restore_complete(ns)
+                and not common.is_fast_reboot_enabled(ns)
+                and xcvr_table_helper.get_state_db_port_table_val_by_key(
+                    logical_port_name, port_mapping, 'host_tx_ready') == 'true'):
+            helper_logger.log_notice("Notify media setting: warm upgrade, MAC up and no SI field for "
+                                     "lport {}; publishing SI_SETTINGS_UNAVAIL to avoid a flap"
+                                     .format(logical_port_name))
+            notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
+            return
+
     if not media_settings_present():
         # No media settings: publish UNAVAIL so orchagent brings the port up on default serdes.
         notify_si_settings_unavailable(logical_port_name, xcvr_table_helper, port_mapping)
         return
-
-    asic_index = port_mapping.get_asic_id_for_logical_port(logical_port_name)
 
     port_speed, lane_count, subport_num = get_speed_lane_count_and_subport(logical_port_name, xcvr_table_helper.get_cfg_port_tbl(asic_index))
     gearbox_lanes_dict = xcvr_table_helper.get_gearbox_line_lanes_dict() or {}

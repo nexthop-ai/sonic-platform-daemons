@@ -1958,6 +1958,37 @@ class TestXcvrdScript(object):
         with patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=False)):
             self._check_notify_media_setting(1)
 
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.notify_si_settings_unavailable')
+    @patch('xcvrd.xcvrd_utilities.media_settings_parser.media_settings_present', MagicMock(return_value=True))
+    @patch('xcvrd.xcvrd_utilities.common.get_namespace_from_asic_id', MagicMock(return_value=''))
+    def test_notify_media_setting_warm_upgrade_publishes_unavail(self, mock_unavail):
+        # D7 warm-upgrade guard: a warm boot from an image that never wrote si_settings_notification
+        # (field absent) with the MAC retained up (host_tx_ready 'true') must publish UNAVAIL, not
+        # NOTIFIED, so orchagent does not reprogram/bounce the live MAC.
+        xcvr_table_helper = MagicMock()
+        xcvr_table_helper.is_si_settings_update_required.return_value = True
+        xcvr_table_helper.get_si_settings_notification.return_value = None     # field absent
+        xcvr_table_helper.get_state_db_port_table_val_by_key.return_value = 'true'  # MAC up
+        port_mapping = PortMapping()
+        port_mapping.handle_port_change_event(PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_ADD))
+
+        # Warm (not fast): the guard fires -> UNAVAIL.
+        with patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=False)):
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
+        mock_unavail.assert_called_once_with('Ethernet0', xcvr_table_helper, port_mapping)
+
+        # Fast reboot: host_tx_ready is stale (the ASIC re-inits, MAC is really down), so the guard
+        # must NOT fire -- NOTIFIED is safe and required. Prove it fell through to the normal path.
+        mock_unavail.reset_mock()
+        with patch('xcvrd.xcvrd_utilities.common.is_syncd_warm_restore_complete', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common.is_fast_reboot_enabled', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True)), \
+             patch('xcvrd.xcvrd_utilities.media_settings_parser.get_speed_lane_count_and_subport', MagicMock(return_value=(100000, 4, 0))), \
+             patch('xcvrd.xcvrd_utilities.media_settings_parser.get_media_settings_key', MagicMock(return_value={})) as mock_key:
+            media_settings_parser.notify_media_setting('Ethernet0', {1: {}}, xcvr_table_helper, port_mapping)
+        mock_key.assert_called()  # entered the normal publish path; the warm-upgrade guard did not short-circuit
+
     @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
     @patch('xcvrd.xcvrd.XcvrTableHelper', MagicMock())
     @patch('xcvrd.xcvrd.XcvrTableHelper.get_cfg_port_tbl', MagicMock())
