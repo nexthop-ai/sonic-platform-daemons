@@ -492,6 +492,14 @@ class DomInfoUpdateTask(DomInfoUpdateBase):
             return
         _, first_logical_port, _ = port_info
 
+        # Update TRANSCEIVER_DOM_SENSOR, so the values written while the link was down
+        # (e.g. tx power at the laser-off floor) do not linger until the next periodic pass
+        if FAST_POLL_DOM_SENSOR not in self.fast_poll_responsibilities:
+            try:
+                self.dom_db_utils.post_port_dom_sensor_info_to_db(first_logical_port)
+            except (KeyError, TypeError) as e:
+                self.log_warning(f"Update DB diagnostics during link change: Got exception {repr(e)} while processing dom info for port {first_logical_port}, ignored")
+
         # Update TRANSCEIVER_DOM_FLAG and metadata tables
         try:
             self.dom_db_utils.post_port_dom_flags_to_db(first_logical_port)

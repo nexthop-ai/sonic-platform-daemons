@@ -6222,6 +6222,7 @@ class TestXcvrdScript(object):
         task.is_port_dom_monitoring_disabled = MagicMock(return_value=False)
         task.vdm_utils.is_transceiver_vdm_supported = MagicMock(return_value=vdm_supported)
         task.xcvr_table_helper.get_status_sw_tbl = MagicMock()
+        task.dom_db_utils.post_port_dom_sensor_info_to_db = MagicMock()
         task.dom_db_utils.post_port_dom_flags_to_db = MagicMock()
         task.status_db_utils.post_port_transceiver_hw_status_flags_to_db = MagicMock()
         task.vdm_db_utils.post_port_vdm_flags_to_db = MagicMock()
@@ -6239,6 +6240,7 @@ class TestXcvrdScript(object):
 
         # Verify function calls
         if asic_index and transceiver_presence and logical_port_list and not port_in_error_status:
+            assert task.dom_db_utils.post_port_dom_sensor_info_to_db.call_count == 1
             assert task.dom_db_utils.post_port_dom_flags_to_db.call_count == 1
             assert task.status_db_utils.post_port_transceiver_hw_status_flags_to_db.call_count == 1
             if vdm_supported:
