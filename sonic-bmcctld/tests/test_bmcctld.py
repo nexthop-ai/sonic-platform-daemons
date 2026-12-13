@@ -6451,3 +6451,163 @@ class TestDatabaseThreadOwnership:
         assert {obj.user_name for obj in tables
                 if obj.table_name == bmcctld.RACK_MANAGER_COMMAND_TABLE} == {
             admission_thread_name, "db-owner-event"}
+
+
+class TestFwInventoryPublisher:
+    """Switch-Host NOS and BIOS versions read once over gNOI File.Get when the host comes ONLINE."""
+
+    def _make_publisher(self, controller, files=None, online=True):
+        files = {
+            "/etc/sonic/sonic_version.yml": b"---\nbuild_version: 'SONiC.master.1-abcdef'\ndebian_version: '13.1'\n",
+            "/sys/class/dmi/id/bios_version": b"1.2.3\n",
+        } if files is None else files
+
+        def get_file(remote_file, timeout_secs):
+            content = files[remote_file]
+            if isinstance(content, Exception):
+                raise content
+            return content
+
+        requester = MagicMock()
+        requester.get_file.side_effect = get_file
+        policy_reader = MagicMock()
+        policy_reader.get_gnoi_cert_paths.return_value = dict(bmcctld.DEFAULT_GNOI_CERT_PATHS)
+        controller.get_db_device_status = MagicMock(
+            return_value=bmcctld.SWITCH_HOST_ONLINE if online else bmcctld.SWITCH_HOST_OFFLINE)
+        publisher = bmcctld.FwInventoryPublisher(
+            controller, policy_reader, lambda: "169.254.100.2", lambda: 8080, MagicMock())
+        publisher.requester_factory = MagicMock(return_value=requester)
+        publisher.stop_event.wait.return_value = False
+        publisher.log_warning = MagicMock()
+        return publisher, requester, files
+
+    @staticmethod
+    def _rows(publisher):
+        table = bmcctld.swsscommon.Table(publisher.state_db, bmcctld.BMC_FW_INVENTORY_TABLE)
+        return {key: dict(table.get(key)[1]) for key in bmcctld.FW_INVENTORY_FILES if table.get(key)[0]}
+
+    @staticmethod
+    def _request_and_wait(publisher):
+        publisher.request()
+        publisher._thread.join(5)
+        assert not publisher._thread.is_alive()
+
+    def test_one_read_publishes_both_versions(self, controller):
+        publisher, requester, _ = self._make_publisher(controller)
+        self._request_and_wait(publisher)
+        publisher.requester_factory.assert_called_once_with(
+            "169.254.100.2", 8080, dict(bmcctld.DEFAULT_GNOI_CERT_PATHS), bmcctld.GNOI_SERVER_NAME)
+        assert self._rows(publisher) == {
+            "SONIC_OS": {"version": "SONiC.master.1-abcdef"},
+            "BIOS": {"version": "1.2.3"},
+        }
+        requester.close.assert_called_once()
+        publisher.stop_event.wait.assert_not_called()
+
+    def test_nothing_is_read_when_the_switch_host_is_not_online(self, controller):
+        publisher, _, _ = self._make_publisher(controller, online=False)
+        self._request_and_wait(publisher)
+        publisher.requester_factory.assert_not_called()
+        assert self._rows(publisher) == {}
+
+    def test_a_booting_switch_host_is_retried_until_it_answers(self, controller):
+        publisher, requester, _ = self._make_publisher(controller)
+        requester.open.side_effect = [bmcctld.GnoiRpcError("connection refused")] * 2 + [None]
+        self._request_and_wait(publisher)
+        assert publisher.stop_event.wait.call_args_list == [call(bmcctld.FW_INVENTORY_RETRY_INTERVAL_SECS)] * 2
+        assert set(self._rows(publisher)) == {"SONIC_OS", "BIOS"}
+        publisher.log_warning.assert_not_called()
+
+    def test_one_unreadable_file_does_not_block_the_other(self, controller):
+        publisher, requester, files = self._make_publisher(controller)
+        files["/sys/class/dmi/id/bios_version"] = bmcctld.GnoiRpcError("permission denied")
+
+        def wait(timeout):
+            files["/sys/class/dmi/id/bios_version"] = b"1.2.3\n"
+            return False
+
+        publisher.stop_event.wait.side_effect = wait
+        self._request_and_wait(publisher)
+        # First attempt: BIOS fails, SONIC_OS is still read. Second attempt: only BIOS.
+        assert [c.args[0] for c in requester.get_file.call_args_list] == [
+            "/sys/class/dmi/id/bios_version", "/etc/sonic/sonic_version.yml", "/sys/class/dmi/id/bios_version"]
+        assert self._rows(publisher) == {
+            "SONIC_OS": {"version": "SONiC.master.1-abcdef"}, "BIOS": {"version": "1.2.3"}}
+
+    def test_retry_ends_with_the_window(self, controller):
+        publisher, requester, _ = self._make_publisher(controller)
+        requester.open.side_effect = bmcctld.GnoiCredentialError("ca_crt: missing")
+        with patch.object(bmcctld, "FW_INVENTORY_RETRY_WINDOW_SECS", 0):
+            self._request_and_wait(publisher)
+        assert publisher.requester_factory.call_count == 1
+        assert self._rows(publisher) == {}
+        assert publisher.log_warning.call_count == 1
+
+    def test_retry_ends_when_the_switch_host_goes_offline(self, controller):
+        publisher, requester, _ = self._make_publisher(controller)
+        requester.open.side_effect = bmcctld.GnoiRpcError("connection refused")
+
+        def wait(timeout):
+            controller.get_db_device_status.return_value = bmcctld.SWITCH_HOST_OFFLINE
+            return False
+
+        publisher.stop_event.wait.side_effect = wait
+        self._request_and_wait(publisher)
+        assert publisher.requester_factory.call_count == 1
+
+    def test_retry_ends_at_daemon_stop(self, controller):
+        publisher, requester, _ = self._make_publisher(controller)
+        requester.open.side_effect = bmcctld.GnoiRpcError("connection refused")
+        publisher.stop_event.wait.return_value = True
+        self._request_and_wait(publisher)
+        assert publisher.requester_factory.call_count == 1
+
+    def test_a_file_without_a_version_is_not_published(self, controller):
+        publisher, _, _ = self._make_publisher(controller, files={
+            "/etc/sonic/sonic_version.yml": b"debian_version: '13.1'\n",
+            "/sys/class/dmi/id/bios_version": b"\n",
+        })
+        assert publisher.read_and_publish({"SONIC_OS", "BIOS"}) == {"SONIC_OS", "BIOS"}
+        assert self._rows(publisher) == {}
+
+    def test_requester_get_file_joins_the_stream(self, monkeypatch, tmp_path):
+        requester, _, _, _, client, _ = TestGnoiRequester()._make_requester(monkeypatch, tmp_path)
+        requester.open()
+        client.file.Get.return_value = iter(
+            [SimpleNamespace(contents=b"1.2"), SimpleNamespace(contents=b".3\n"), SimpleNamespace(contents=b"")])
+        assert requester.get_file("/sys/class/dmi/id/bios_version", 10) == b"1.2.3\n"
+        assert client.file.Get.call_args[0][0].remote_file == "/sys/class/dmi/id/bios_version"
+        assert client.file.Get.call_args[1] == {"timeout": 10}
+
+    def test_requester_get_file_normalizes_rpc_errors(self, monkeypatch, tmp_path):
+        requester, _, _, _, client, _ = TestGnoiRequester()._make_requester(monkeypatch, tmp_path)
+        requester.open()
+        client.file.Get.side_effect = FakeGrpcError("unavailable")
+        with pytest.raises(bmcctld.GnoiRpcError):
+            requester.get_file("/etc/sonic/sonic_version.yml", 10)
+
+    def test_power_on_confirmed_requests_a_read(self, chassis, controller):
+        chassis.switch_host.set_oper_status(MockModule.MODULE_STATUS_OFFLINE)
+        controller.on_host_online = MagicMock()
+        assert controller.power_on(threading.Event()) == bmcctld.PowerCallResult.CONFIRMED
+        controller.on_host_online.assert_called_once()
+
+    def test_power_off_does_not_request_a_read(self, chassis, controller):
+        controller.on_host_online = MagicMock()
+        assert controller.power_off(threading.Event()) == bmcctld.PowerCallResult.CONFIRMED
+        controller.on_host_online.assert_not_called()
+
+    @pytest.mark.parametrize("oper_status,admin_status,requested", [
+        (MockModule.MODULE_STATUS_ONLINE, bmcctld.ADMIN_UP, True),
+        (MockModule.MODULE_STATUS_OFFLINE, bmcctld.ADMIN_DOWN, False),
+    ])
+    def test_daemon_start_requests_a_read_only_when_the_host_is_online(
+            self, chassis, oper_status, admin_status, requested):
+        chassis.switch_host.set_oper_status(oper_status)
+        daemon = _make_daemon(chassis, admin_status=admin_status)
+        daemon._event_log = MagicMock()
+        daemon.event_handler.run_event_loop = lambda: daemon.stop_event.wait(5)
+        daemon._run_action_loop = MagicMock()
+        daemon.fw_inventory.request = MagicMock()
+        assert daemon.run() is False
+        assert daemon.fw_inventory.request.called is requested

@@ -82,7 +82,7 @@ except ImportError as e:
 
 import grpc
 from sonic_grpc.gnoi.client import GnoiClient
-from sonic_grpc.gnoi import system_pb2
+from sonic_grpc.gnoi import file_pb2, system_pb2
 
 
 CRITICAL_EVENT_LOG_FILE = "/host/bmc/event.log"
@@ -210,6 +210,7 @@ SYSTEM_LEAK_STATUS_KEY = "system"
 RACK_MANAGER_COMMAND_TABLE = "RACK_MANAGER_COMMAND"
 RACK_MANAGER_ALERT_TABLE = "RACK_MANAGER_ALERT"
 RACK_MANAGER_DATA_TABLE = "RACK_MANAGER_DATA"
+BMC_FW_INVENTORY_TABLE = "BMC_FW_INVENTORY"
 
 # Rack Manager telemetry (RACK_MANAGER_DATA) keys whose NORMAL reading clears the
 # matching RACK_MANAGER_ALERT. Mirrors CriticalEventChecker.ALERT_KEYS but is kept
@@ -373,6 +374,17 @@ SELECT_TIMEOUT_MSECS = 1000
 GNOI_REQUEST_TIMEOUT_SECS = 30
 GNOI_STATUS_RPC_TIMEOUT_SECS = 10
 GNOI_STATUS_POLL_INTERVAL_SECS = 1
+
+# Switch-Host firmware versions: BMC_FW_INVENTORY key -> file read from the Switch-Host.
+# Read once each time the Switch-Host comes ONLINE. ONLINE means powered, not booted,
+# so the read is retried until the Switch-Host answers, within a bounded window.
+FW_INVENTORY_FILES = {
+    "SONIC_OS": "/etc/sonic/sonic_version.yml",
+    "BIOS": "/sys/class/dmi/id/bios_version",
+}
+FW_INVENTORY_RPC_TIMEOUT_SECS = 10
+FW_INVENTORY_RETRY_INTERVAL_SECS = 30
+FW_INVENTORY_RETRY_WINDOW_SECS = 900
 
 # Polling constants for verifying oper_status after power* API calls
 # We can make it a configurable parameter by letting platform decide how much time each platform
@@ -656,6 +668,16 @@ class GnoiRequester:
         except (grpc.RpcError, RuntimeError, ValueError) as e:
             raise GnoiRpcError(str(e)) from e
 
+    def get_file(self, remote_file, timeout_secs):
+        """Return the content of a file on the Switch-Host (gNOI File.Get)."""
+        request = file_pb2.GetRequest(remote_file=remote_file)
+        try:
+            return b"".join(
+                response.contents
+                for response in self._live_client().file.Get(request, timeout=timeout_secs))
+        except (grpc.RpcError, RuntimeError, ValueError) as e:
+            raise GnoiRpcError(str(e)) from e
+
 
 # ============================================================
 # SwitchHostController
@@ -672,6 +694,8 @@ class SwitchHostController(EventLogger):
         self.chassis = chassis
         self._switch_host_module = None
         self.critical_event_checker = critical_event_checker
+        # Called, when set, after a power-on or power-cycle is confirmed ONLINE.
+        self.on_host_online = None
         self.state_db = daemon_base.db_connect("STATE_DB")
         self.config_db = daemon_base.db_connect("CONFIG_DB")
 
@@ -826,6 +850,8 @@ class SwitchHostController(EventLogger):
                 return verified
             # Write final stable power state (e.g. POWER_ON/OFF); device_status from live oper_status
             self._write_label(final_power_state, what="final label")
+            if expected_oper == SWITCH_HOST_ONLINE and self.on_host_online is not None:
+                self.on_host_online()
             return verified
         except Exception as e:
             self.log_error("Failed to {} Switch-Host: {}".format(op_name, repr(e)))
@@ -1474,6 +1500,92 @@ class GracefulShutdownHandler(EventLogger):
 
 
 # ============================================================
+# FwInventoryPublisher
+# ============================================================
+
+class FwInventoryPublisher(logger.Logger):
+    """
+    Publishes the Switch-Host NOS and BIOS versions to BMC_FW_INVENTORY in STATE_DB.
+
+    Each time the Switch-Host comes ONLINE the versions are read from it once,
+    over the mTLS gNOI channel the graceful shutdown uses, on a short-lived
+    helper thread. The thread ends after the first complete read, when the
+    Switch-Host leaves ONLINE, or when the retry window is over.
+    """
+
+    def __init__(self, controller, policy_reader, addr_reader, port_reader, stop_event):
+        super(FwInventoryPublisher, self).__init__(SYSLOG_IDENTIFIER)
+        self.controller = controller
+        self.policy_reader = policy_reader
+        self.addr_reader = addr_reader
+        self.port_reader = port_reader
+        self.stop_event = stop_event
+        self.requester_factory = GnoiRequester
+        self.state_db = daemon_base.db_connect("STATE_DB")
+        self._thread = None
+
+    def request(self):
+        """The Switch-Host came ONLINE: read its versions. Called on the main thread; never blocks."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True, name="bmcctld-fw-inventory")
+        self._thread.start()
+
+    @staticmethod
+    def parse_version(key, content):
+        """Return the version in the content of the file read for key, or None."""
+        if key == "SONIC_OS":
+            match = re.search(r"^build_version:\s*['\"]?([^'\"\s]+)", content, re.MULTILINE)
+            return match.group(1) if match else None
+        return content.strip() or None
+
+    def read_and_publish(self, pending):
+        """One attempt for the pending keys. Returns the keys still not read."""
+        requester = self.requester_factory(
+            self.addr_reader(), self.port_reader(),
+            self.policy_reader.get_gnoi_cert_paths(), GNOI_SERVER_NAME)
+        table = swsscommon.Table(self.state_db, BMC_FW_INVENTORY_TABLE)
+        missing = set(pending)
+        try:
+            requester.open()
+            for key in sorted(pending):
+                # A file that cannot be read does not block the other one.
+                try:
+                    content = requester.get_file(FW_INVENTORY_FILES[key], FW_INVENTORY_RPC_TIMEOUT_SECS)
+                except GnoiRpcError as e:
+                    self.log_info("Switch-Host firmware version {} not read yet: {}".format(key, str(e)))
+                    continue
+                version = self.parse_version(key, content.decode("utf-8", errors="replace"))
+                if version:
+                    table.set(key, swsscommon.FieldValuePairs([("version", version)]))
+                    self.log_notice("Switch-Host firmware version {} = {}".format(key, version))
+                    missing.discard(key)
+        except GnoiRpcError as e:
+            self.log_info("Switch-Host firmware version not read yet: {}".format(str(e)))
+        finally:
+            try:
+                requester.close()
+            except GnoiRpcError:
+                pass
+        return missing
+
+    def _run(self):
+        pending = set(FW_INVENTORY_FILES)
+        deadline = time.monotonic() + FW_INVENTORY_RETRY_WINDOW_SECS
+        # HOST_STATE rather than the platform: no platform call from this thread.
+        while self.controller.get_db_device_status() == SWITCH_HOST_ONLINE:
+            pending = self.read_and_publish(pending)
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                self.log_warning("Switch-Host firmware version not read within {}s: {}".format(
+                    FW_INVENTORY_RETRY_WINDOW_SECS, ", ".join(sorted(pending))))
+                return
+            if self.stop_event.wait(FW_INVENTORY_RETRY_INTERVAL_SECS):
+                return
+
+
+# ============================================================
 # BmcEventHandler
 # ============================================================
 
@@ -1886,6 +1998,12 @@ class BmcctldDaemon(daemon_base.DaemonBase):
         self.controller = SwitchHostController(self.chassis, self.critical_event_checker)
         self.graceful_shutdown = GracefulShutdownHandler(self.controller, self.policy_reader, self.stop_event)
         self.gnoi_requester_factory = GnoiRequester
+        self.fw_inventory = FwInventoryPublisher(
+            self.controller, self.policy_reader,
+            self.graceful_shutdown._get_switch_host_addr,
+            self.graceful_shutdown._get_switch_host_gnoi_port,
+            self.stop_event)
+        self.controller.on_host_online = self.fw_inventory.request
         self.action_queue = ActionQueue()
         self.event_handler = BmcEventHandler(
             self.action_queue,
@@ -2330,6 +2448,7 @@ class BmcctldDaemon(daemon_base.DaemonBase):
         if self.controller.get_oper_status() == SWITCH_HOST_ONLINE:
             self._event_log.log_notice("STARTUP: Switch-Host already ONLINE (daemon restart); "
                                        "skipping boot sequence")
+            self.fw_inventory.request()
         elif not self.chassis.is_liquid_cooled():
             admin_status = self.policy_reader.get_switch_host_admin_status()
             if admin_status != ADMIN_UP:
